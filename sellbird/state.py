@@ -2320,7 +2320,8 @@ class StateManager:
     # ── Suppressions: addresses and domains never emailed ──
 
     SUPPRESSION_KINDS = ("address", "domain")
-    SUPPRESSION_REASONS = ("opted_out", "bounced", "complaint", "manual", "imported")
+    SUPPRESSION_REASONS = ("opted_out", "bounced", "complaint", "manual", "imported",
+                           "left_company")
 
     @staticmethod
     def suppression_key(kind: str, value: str) -> str:
@@ -2336,6 +2337,19 @@ class StateManager:
             if "." not in value or " " in value:
                 return ""
         return value
+
+    async def prospect_ids_at_domain(self, domain: str) -> list[str]:
+        """Every prospect whose email address is at exactly this domain."""
+        domain = (domain or "").strip().lower()
+        if not domain:
+            return []
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT id FROM prospects WHERE email != '' "
+                "AND LOWER(SUBSTR(email, INSTR(email, '@') + 1)) = ?",
+                (domain,),
+            ) as cursor:
+                return [r[0] for r in await cursor.fetchall()]
 
     async def add_suppression(self, kind: str, value: str, reason: str = "manual",
                               source: str = "") -> bool:

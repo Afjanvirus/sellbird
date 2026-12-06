@@ -26,11 +26,13 @@ from sellbird.email_style import style_problems, tidy
 from sellbird.humanize import humanize, humanizer_enabled
 from sellbird.integrations.instantly import InstantlyClient
 from sellbird.integrations.mail_provider import (
-    NATIVE_PROVIDERS, get_mail_provider, strip_quoted_reply,
+    NATIVE_PROVIDERS, bounce_is_domain_wide, get_mail_provider, strip_quoted_reply,
 )
 from sellbird.models.conversation import Conversation, Message
 from sellbird.send_window import recipient_zone
-from sellbird.state import COLLEAGUE_REPLIED, REVIEW_NEXT_REPLY_KEY, StateManager
+from sellbird.state import (
+    COLLEAGUE_REPLIED, FREE_MAIL_DOMAINS, REVIEW_NEXT_REPLY_KEY, StateManager,
+)
 from sellbird.sending_mode import sync_sending_mode
 from sellbird.startups import startup_facts
 from sellbird.untrusted import UNTRUSTED_RULE, fence
@@ -1351,6 +1353,8 @@ class Handler:
                 f"Handler: BOUNCE for {prospect.email} — marked invalid, "
                 f"cancelled {cancelled} queued email(s)."
             )
+            if bounce_is_domain_wide(msg.body):
+                await self._block_bounced_domain(prospect.email)
         else:
             logger.warning(
                 f"Handler: bounce received ({msg.subject[:60]}) but couldn't "
@@ -1378,6 +1382,30 @@ class Handler:
             )
             await self.state.set_setting(KILL_SWITCH_KEY, reason)
             logger.error(f"Handler: KILL SWITCH ENGAGED — {reason}")
+
+    async def _block_bounced_domain(self, email: str):
+        """The bounce said the whole domain is unreachable, so everyone there
+        would bounce too: block the domain, mark their addresses invalid and
+        cancel what's queued to them. Never a shared provider like gmail.com."""
+        domain = email.rpartition("@")[2].strip().lower()
+        if not domain or domain in FREE_MAIL_DOMAINS:
+            return
+        try:
+            await self.state.add_suppression("domain", domain, "bounced", "bounce")
+        except Exception as e:
+            logger.warning(f"Handler: could not block {domain!r}: {e}")
+        others = 0
+        for pid in await self.state.prospect_ids_at_domain(domain):
+            other = await self.state.get_prospect(pid)
+            if other is None or other.email_status == "invalid":
+                continue
+            await self.state.update_prospect_email(pid, other.email, "invalid")
+            await self.state.cancel_pending_outbox_for_prospect(pid, reason="bounced")
+            others += 1
+        logger.warning(
+            f"Handler: {domain} can't take mail at all. Blocked the domain and "
+            f"marked {others} other address(es) there invalid."
+        )
 
     async def _queue_native_reply(
         self, response: str, prospect, convo, reply_meta: dict, intent: str
