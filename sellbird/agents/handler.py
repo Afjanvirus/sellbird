@@ -31,7 +31,8 @@ from sellbird.integrations.mail_provider import (
 from sellbird.models.conversation import Conversation, Message
 from sellbird.send_window import recipient_zone
 from sellbird.state import (
-    COLLEAGUE_REPLIED, FREE_MAIL_DOMAINS, REVIEW_NEXT_REPLY_KEY, StateManager,
+    COLLEAGUE_REPLIED, FREE_MAIL_DOMAINS, LEFT_COMPANY_KEY, REVIEW_NEXT_REPLY_KEY,
+    StateManager,
 )
 from sellbird.sending_mode import sync_sending_mode
 from sellbird.startups import startup_facts
@@ -54,6 +55,7 @@ INTENT_LABELS = {
     "question",
     "unsubscribe",
     "escalate",
+    "left_company",
 }
 
 # Intents that get an automated reply. Everything else is closed,
@@ -63,7 +65,15 @@ AUTO_REPLY_INTENTS = {"accepted_offer", "interested", "objection", "question", "
 # retry of the same reply never hands them off twice.
 HANDOFF_KEY = "handoff:"
 # Replies that don't stop the cold email to the rest of their company.
-NO_COMPANY_STOP_INTENTS = {"ooo", "wrong_person"}
+NO_COMPANY_STOP_INTENTS = {"ooo", "wrong_person", "left_company"}
+# "I'm no longer with X", "I left the company", "not at X anymore": the person
+# moved on, so their answer isn't their company's. Matched on their own words.
+LEFT_COMPANY_RE = re.compile(
+    r"(?i)\b(?:no\s+longer\s+(?:with|at|employed|working|work\s+(?:at|for|with)|part\s+of)"
+    r"|left\s+the\s+(?:company|business|firm|organi[sz]ation|team)"
+    r"|moved\s+on\s+from|not\s+(?:with|at)\s+[\w.&' -]{1,40}?\s+any\s?more"
+    r"|(?:don't|do\s+not)\s+work\s+(?:at|for|with)\s+[\w.&' -]{1,40}?\s+any\s?more"
+    r"|my\s+last\s+day\s+(?:at|with|was))")
 
 # Hard opt-out phrases. If any of these appear, we ALWAYS honor the
 # opt-out regardless of what the LLM classifier says.
@@ -894,8 +904,16 @@ class Handler:
             intent = "escalate"
         else:
             intent = await self._classify_intent(reply_text, prospect)
+        left = intent == "left_company" or bool(LEFT_COMPANY_RE.search(reply_text or ""))
+        if left and intent not in ("unsubscribe", "escalate"):
+            intent = "left_company"
         logger.info(f"Handler: Intent for {lead_email}: {intent}")
-        if intent not in NO_COMPANY_STOP_INTENTS:
+        if left:
+            # They moved on: their company never answered. Colleagues stay
+            # reachable, and the Writer may now write to one of them.
+            await self.state.set_setting(LEFT_COMPANY_KEY + prospect.id,
+                                         prospect.company or "their company")
+        elif intent not in NO_COMPANY_STOP_INTENTS:
             await self._stop_colleagues(prospect)
 
         # 2. The conversation as it will be, in memory only. Nothing about
@@ -1047,6 +1065,15 @@ class Handler:
             )
             logger.info(f"Handler: {lead_email} wrote back but is on the do-not-contact list. "
                         "Handed to you; Sellbird won't answer.")
+            return
+
+        if intent == "left_company":
+            # No reply, nothing more to this address; a colleague is next.
+            await self.state.update_conversation(convo.id, status="closed", stage="closed_lost")
+            await self.state.update_prospect_status(prospect.id, "lost")
+            await self._suppress(lead_email, "left_company", "reply")
+            logger.info(f"Handler: {lead_email} no longer works at {prospect.company}. "
+                        "Closed; their colleagues can still be emailed.")
             return
 
         if intent == "not_interested":
@@ -1470,6 +1497,7 @@ class Handler:
 - "escalate" — angry, hostile, threatens legal action, or mentions spam/compliance
 - "ooo" — out of office / auto-reply
 - "wrong_person" — not the right contact, suggests someone else
+- "left_company" — says they no longer work at the company (left, moved on)
 - "question" — asking for more information before deciding
 
 When in doubt between "not_interested" and "unsubscribe", choose "unsubscribe".

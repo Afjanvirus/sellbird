@@ -59,6 +59,10 @@ MEETING_BOOKED = "meeting booked"
 # Setting set (to their name) when someone's reply stops their company.
 # An out-of-office or a "wrong person" doesn't set it.
 COMPANY_STOP_KEY = "company_stop:"
+# Setting set (to their company) when someone replies that they no longer
+# work there. Their reply never stops their company, and the Writer's
+# one_per_company rule doesn't count them, so a colleague gets written to.
+LEFT_COMPANY_KEY = "left_company:"
 # Shared mailbox providers: two people on one aren't colleagues.
 FREE_MAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "hotmail.com",
